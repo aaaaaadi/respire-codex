@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { handleHook } from '../lib/hook.js'
 import { withState, keyOf } from '../lib/state.js'
+import { RuntimeError } from '../vendor/respire-runtime-client.mjs'
 
 const id = '12345678-1234-1234-1234-123456789012'
 const hit = { id, title: '项目使用中文提交', score: 0.8 }
@@ -68,20 +69,47 @@ test('optional hints defer to strict output formats and empty writes stay skippe
   await setMemoryStatus(false, options.settingsFile)
   assert.equal((await memoryStatus(options.settingsFile)).showMemoryStatus, false)
 })
-test('visible recall counts only safe delivered candidates and distinguishes empty from unavailable', async t => {
+test('visible recall counts only safe delivered candidates and defers final outcomes', async t => {
   for (const [response, expected] of [
     [{ hits: [hit, { ...hit, title: 'password=hidden' }].map(memory => ({ memory, score: hit.score })) }, /Memory: 1 found/],
-    [{ hits: [] }, /Memory: no match/],
+    [{ hits: [] }, /Automatic recall succeeded with zero candidates/],
+    [{ hits: [{ memory: { ...hit, title: 'password=hidden' }, score: hit.score }] }, /No candidate titles were shown/],
     [{ status: 'skip', summary: { reason: 'paused' } }, /Memory: skipped \(paused\)/],
     [{ status: 'skip' }, /Memory: skipped/],
     [{ status: 'skip', summary: { reason: 'paused' }, hits: [] }, /Memory: skipped \(paused\)/],
-    [{ status: 'fail' }, /Memory: unavailable/],
+    [{ status: 'fail' }, /Automatic recall failed\./],
   ]) {
     const output = text(await handleHook(base, await setup(t, response)))
     assert.match(output, expected)
     assert.doesNotMatch(output, /password=hidden/)
     if (response.status === 'skip') assert.match(output, /recall skipped/)
   }
+})
+test('recall failures expose only a safe returned code as initial evidence', async t => {
+  const thrown = [
+    [new RuntimeError('http_error', 'token=hidden', 503), /\(503\)/],
+    [new RuntimeError('transport_error', 'token=hidden'), /\(transport_error\)/],
+    [new Error('token=hidden; request ID 9999'), /failed\.$/],
+  ]
+  const returned = [
+    [{ status: 'fail', error: { code: 10013, message: 'token=hidden' }, hits: [] }, /\(10013\)/],
+    [{ status: 'fail', summary: { reason: 'runtime_transport' } }, /\(runtime_transport\)/],
+    [{ status: 'fail', error: { code: 'github_pat_withasecret' } }, /failed\.$/],
+    [{ status: 'fail', error: { code: 'RANDOMUNPREFIXEDSECRET00' } }, /failed\.$/],
+  ]
+  for (const [kind, cases] of [['thrown', thrown], ['returned', returned]]) {
+    for (const [failure, expected] of cases) {
+      const options = await setup(t, failure)
+      if (kind === 'thrown') options.call = async () => { throw failure }
+      const output = text(await handleHook(base, options))
+      const initial = output.split('\n').find(line => line.includes('Automatic recall failed'))
+      assert.ok(initial)
+      assert.match(initial, expected)
+      assert.doesNotMatch(output, /token=hidden|9999|github_pat_withasecret|RANDOMUNPREFIXEDSECRET00|Memory: unavailable/)
+    }
+  }
+  const hidden = { ...await setup(t, { status: 'fail', error: { code: 10013 } }), showStatus: false }
+  assert.doesNotMatch(text(await handleHook(base, hidden)), /Memory:|Used:|visible hints/)
 })
 test('prior storage requires nonempty written IDs and readback of every written ID', async t => {
   for (const [archive, expected] of [
@@ -165,5 +193,9 @@ test('visible adoption requires per-record basis/reference/history labels withou
   assert.match(output, /at most 24 Unicode characters/);
   assert.match(output, /counting letters, digits, spaces, and punctuation individually/);
   assert.match(output, /never append record IDs/);
-  assert.match(output, /Memory: unused/);
+  for (const label of ['no match', 'not used', 'recall failed', 'read failed']) {
+    assert.ok(output.includes('Memory: ' + label))
+  }
+  assert.match(output, /successful retry of the same operation clears its failure/)
+  assert.doesNotMatch(output, /Memory: unused/)
 });
